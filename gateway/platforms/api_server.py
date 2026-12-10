@@ -7901,14 +7901,23 @@ class APIServerAdapter(BasePlatformAdapter):
                 try:
                     request_prompt = ephemeral_system_prompt
                     png_reply = None
+                    bundle = None
                     complete_callback = tool_complete_callback
                     if verify_attachment_reply and not (device_evidence_required or business_evidence_required):
                         from gateway.png_delivery import PngReply
                         from hermes_constants import get_hermes_home
-                        png_reply = PngReply(user_message, Path(get_hermes_home()) / "cache" / "images")
+                        from gateway.attachment_bundle import current_request, plan, deliver
+                        query = current_request(user_message)
+                        png_reply = PngReply(query, Path(get_hermes_home()) / "cache" / "images")
                         from gateway.png_delivery import clean_history
                         request_prompt = png_reply.instructions(ephemeral_system_prompt)
-
+                        bundle = plan(png_reply, query)
+                        if bundle or len(png_reply.names) > 1:
+                            logger.info("Attachment route=%s input=%s count=%d",
+                                        "bundle" if bundle else "legacy",
+                                        type(user_message).__name__, len(png_reply.names))
+                        if bundle:
+                            request_prompt = (ephemeral_system_prompt or '') + bundle[1]
 
                         def complete_callback(tool_call_id, function_name, function_args, function_result):
                             png_reply.record(function_name, function_result)
@@ -7951,12 +7960,16 @@ class APIServerAdapter(BasePlatformAdapter):
                     # rather than in each route.  Only two callers pass
                     # ``agent_ref``, and only /v1/runs has a run_id, so neither
                     # is a usable hook for the rest.
-                    if png_reply and png_reply.turn_hint:
+                    if bundle:
+                        agent.tools = []
+                        agent.valid_tool_names = set()
+                        agent._there_file_hint = bundle[1]
+                    elif png_reply and png_reply.turn_hint:
                         agent._there_file_hint = png_reply.turn_hint
                         agent._there_bind_output = png_reply.bind_output
                     self._shutdown_interruptible_agents[id(agent)] = agent
                     result = agent.run_conversation(
-                        user_message=user_message,
+                        user_message=query if bundle else user_message,
                         conversation_history=clean_history(conversation_history) if png_reply else conversation_history,
                         task_id=effective_task_id,
                     )
@@ -7964,8 +7977,11 @@ class APIServerAdapter(BasePlatformAdapter):
                         final = result.get("final_response") or ""
                         if not (result.get("failed") or result.get("partial") or result.get("error")
                                 or result.get("completed") is False):
-                            final = png_reply.finish(final, validate_media_delivery_path, MEDIA_TAG_CLEANUP_RE)
-                        elif "/api/v1/agent-files/" in final.lower() or "media:" in final.lower():
+                            if bundle:
+                                final = deliver(png_reply, bundle[0], final, validate_media_delivery_path)
+                            else:
+                                final = png_reply.finish(final, validate_media_delivery_path, MEDIA_TAG_CLEANUP_RE)
+                        elif bundle or "/api/v1/agent-files/" in final.lower() or "media:" in final.lower():
                             final = "本次附件未完成，请重新生成。"
                         result["final_response"] = final
                         if stream_delta_callback and final:
