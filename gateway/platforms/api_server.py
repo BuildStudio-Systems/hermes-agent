@@ -5696,6 +5696,9 @@ class APIServerAdapter(BasePlatformAdapter):
             virtual_model=self._model_name,
             allow_bare_model=self._direct_model_requests,
         )
+        from gateway.png_delivery import attachment_request
+        if (there_chat or _api_request_file_owner.get()) and self._file_delivery_active() and attachment_request(user_message):
+            agent_overrides["verify_attachment_reply"] = True
         if generation_options:
             agent_overrides["generation_options"] = generation_options
         selection_error = self._request_route_conflict_error(
@@ -7822,6 +7825,7 @@ class APIServerAdapter(BasePlatformAdapter):
         session_model: Optional[str] = None,
         requested_runtime: Optional[Dict[str, Any]] = None,
         route_source: str = "global",
+        verify_attachment_reply: bool = False,
         confirmed_runtime_lock: bool = False,
     ) -> tuple:
         """
@@ -7895,13 +7899,31 @@ class APIServerAdapter(BasePlatformAdapter):
                 )
                 agent = None
                 try:
+                    request_prompt = ephemeral_system_prompt
+                    png_reply = None
+                    complete_callback = tool_complete_callback
+                    if verify_attachment_reply and not (device_evidence_required or business_evidence_required):
+                        from gateway.png_delivery import PngReply
+                        from hermes_constants import get_hermes_home
+                        png_reply = PngReply(user_message, Path(get_hermes_home()) / "cache" / "images")
+                        from gateway.png_delivery import clean_history
+                        request_prompt = png_reply.instructions(ephemeral_system_prompt)
+
+
+                        def complete_callback(tool_call_id, function_name, function_args, function_result):
+                            png_reply.record(function_name, function_result)
+                            if function_name == "terminal" and png_reply.slots:
+                                agent._there_file_hint = png_reply.next_hint(validate_media_delivery_path)
+                            if tool_complete_callback:
+                                tool_complete_callback(tool_call_id, function_name, function_args, function_result)
+
                     agent = self._create_agent(
-                        ephemeral_system_prompt=ephemeral_system_prompt,
+                        ephemeral_system_prompt=request_prompt,
                         session_id=session_id,
-                        stream_delta_callback=(lambda _delta: None) if (device_evidence_required or business_evidence_required) and stream_delta_callback else stream_delta_callback,
+                        stream_delta_callback=(lambda _delta: None) if (device_evidence_required or business_evidence_required or png_reply) and stream_delta_callback else stream_delta_callback,
                         tool_progress_callback=tool_progress_callback,
                         tool_start_callback=tool_start_callback,
-                        tool_complete_callback=tool_complete_callback,
+                        tool_complete_callback=complete_callback,
                         gateway_session_key=gateway_session_key,
                         requested_model=requested_model,
                         requested_provider=requested_provider,
@@ -7929,12 +7951,25 @@ class APIServerAdapter(BasePlatformAdapter):
                     # rather than in each route.  Only two callers pass
                     # ``agent_ref``, and only /v1/runs has a run_id, so neither
                     # is a usable hook for the rest.
+                    if png_reply and png_reply.turn_hint:
+                        agent._there_file_hint = png_reply.turn_hint
+                        agent._there_bind_output = png_reply.bind_output
                     self._shutdown_interruptible_agents[id(agent)] = agent
                     result = agent.run_conversation(
                         user_message=user_message,
-                        conversation_history=conversation_history,
+                        conversation_history=clean_history(conversation_history) if png_reply else conversation_history,
                         task_id=effective_task_id,
                     )
+                    if png_reply:
+                        final = result.get("final_response") or ""
+                        if not (result.get("failed") or result.get("partial") or result.get("error")
+                                or result.get("completed") is False):
+                            final = png_reply.finish(final, validate_media_delivery_path, MEDIA_TAG_CLEANUP_RE)
+                        elif "/api/v1/agent-files/" in final.lower() or "media:" in final.lower():
+                            final = "本次附件未完成，请重新生成。"
+                        result["final_response"] = final
+                        if stream_delta_callback and final:
+                            stream_delta_callback(final)
                     if device_evidence_required:
                         result = verified_result(result, device_evidence, user_message)
                         if stream_delta_callback:

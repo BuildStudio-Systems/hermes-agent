@@ -2513,6 +2513,15 @@ def run_conversation(
                 agent._sanitize_tool_calls_for_strict_api(api_msg, model=_sanitize_model)
             # Keep 'reasoning_details' - OpenRouter uses this for multi-turn reasoning context
             # The signature field helps maintain reasoning continuity
+            # The target path belongs to this call, never to stored history.
+            if idx == current_turn_user_idx and api_msg.get("role") == "user":
+                hint = getattr(agent, "_there_file_hint", None)
+                if isinstance(hint, str) and hint:
+                    content = api_msg.get("content")
+                    if isinstance(content, str):
+                        api_msg["content"] = content + hint
+                    elif isinstance(content, list):
+                        api_msg["content"] = [*content, {"type": "text", "text": hint}]
             api_messages.append(api_msg)
 
         # Build the final system message: cached prompt + ephemeral system prompt.
@@ -7595,6 +7604,9 @@ def run_conversation(
                 assistant_message.tool_calls = agent._cap_delegate_task_calls(
                     assistant_message.tool_calls
                 )
+                bind_output = getattr(agent, '_there_bind_output', None)
+                if callable(bind_output):
+                    bind_output(assistant_message.tool_calls)
                 assistant_message.tool_calls = agent._deduplicate_tool_calls(
                     assistant_message.tool_calls
                 )
